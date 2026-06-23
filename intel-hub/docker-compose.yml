@@ -1,0 +1,97 @@
+# IntelPulse · 脉讯 — Docker Compose
+version: "3.8"
+
+services:
+  # ---- 数据库 ----
+  mysql:
+    image: mysql:8.0
+    container_name: intelpulse-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-intelpulse2026}
+      MYSQL_DATABASE: intel_hub_db
+      MYSQL_CHARSET: utf8mb4
+      MYSQL_COLLATION: utf8mb4_unicode_ci
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    ports:
+      - "127.0.0.1:3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      retries: 5
+
+  # ---- Web 服务 ----
+  api:
+    build: .
+    container_name: intelpulse-api
+    restart: always
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      INTEL_DB_HOST: mysql
+      INTEL_DB_PORT: "3306"
+      INTEL_DB_USER: root
+      INTEL_DB_PASSWORD: ${DB_PASSWORD:-intelpulse2026}
+      INTEL_DB_NAME: intel_hub_db
+      INTEL_SSL_VERIFY: "false"
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  # ---- 采集 Worker ----
+  worker:
+    build: .
+    container_name: intelpulse-worker
+    restart: always
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      INTEL_DB_HOST: mysql
+      INTEL_DB_PORT: "3306"
+      INTEL_DB_USER: root
+      INTEL_DB_PASSWORD: ${DB_PASSWORD:-intelpulse2026}
+      INTEL_DB_NAME: intel_hub_db
+      INTEL_SSL_VERIFY: "false"
+    command: python3 -c "
+import asyncio
+from scheduler import crawl_all_sources
+
+async def loop():
+    print('[Worker] 采集 Worker 已启动')
+    await asyncio.sleep(10)
+    while True:
+        try:
+            result = await crawl_all_sources()
+            if isinstance(result, dict) and result.get('status') == 'no sources due':
+                pass
+            elif isinstance(result, list):
+                s = sum(1 for r in result if r.get('status') == 'success')
+                f = sum(1 for r in result if r.get('status') == 'failed')
+                if s or f:
+                    print(f'[Worker] 完成: {s}成功 {f}失败')
+        except Exception as e:
+            print(f'[Worker] 异常: {e}')
+        await asyncio.sleep(300)
+
+asyncio.run(loop())
+"
+
+  # ---- Nginx ----
+  nginx:
+    image: nginx:alpine
+    container_name: intelpulse-nginx
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./web:/usr/share/nginx/html:ro
+    depends_on:
+      - api
+
+volumes:
+  mysql_data:
